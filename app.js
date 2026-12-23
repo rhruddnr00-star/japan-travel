@@ -106,7 +106,7 @@ const toB64 = b => new Promise((ok, no) => { const r = new FileReader(); r.onloa
 const syncText = () => !T.sync?.url ? '드라이브 연결 전이에요. 기록은 이 휴대폰에만 저장돼요.' : sync.state === 'ok' ? `드라이브와 맞춤 (${hm(sync.at)})` : sync.state === 'fail' ? sync.msg : '맞추는 중…';
 
 /* ---------- 사진 ---------- */
-let photoFor = null;
+let photoFor = null, misFor = null;
 async function addPhotos(files) {
   let n = 0;
   for (const f of files) {
@@ -115,14 +115,14 @@ async function addPhotos(files) {
       const c = Object.assign(document.createElement('canvas'), { width: Math.round(bmp.width * k), height: Math.round(bmp.height * k) });
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close();
       const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', .84));
-      const id = 'photo:' + uid(), t = f.lastModified || Date.now(), row = photoFor && findRow(photoFor);
+      const id = 'photo:' + uid(), t = f.lastModified || Date.now(), row = photoFor && findRow(photoFor), mis = misFor && findMis(misFor);
       await tx('blobs', 'readwrite', s => s.put(blob, id));
-      const D = row ? row.day : T.days.find(d => d.date === ymd(t)) || T.days[day];
-      await put(id, { row: row ? row.r.id : '', day: D.n, date: D.date, place: row ? pick(row.r).name : '우리 둘', by: who, taken: t, cap: '' });
+      const D = mis ? mis.day : row ? row.day : T.days.find(d => d.date === ymd(t)) || T.days[day];
+      await put(id, { row: row ? row.r.id : '', day: D.n, date: D.date, place: mis ? mis.m.place : row ? pick(row.r).name : '우리 둘', by: who, taken: t, cap: mis ? mis.m.text : '', ...(mis ? { mission: mis.m.id } : {}) });
       n++;
     } catch (e) { toast('열 수 없는 사진이 있어요'); }
   }
-  if (n) toast(`사진 ${n}장을 저장했어요`);
+  if (n) toast(misFor ? '인증 완료! 도장 참!' : `사진 ${n}장을 저장했어요`);
   if (n && $('#place')) placeSheet($('#place').dataset.id, true);
 }
 async function fillImgs() {
@@ -153,6 +153,9 @@ const TABS = [['today', '오늘'], ['plan', '일정'], ['talk', '회화'], ['us'
 
 /* ---------- 일정 계산 ---------- */
 function findRow(id) { for (const d of T.days) for (const r of d.rows) if (r.id === id) return { day: d, r }; return null; }
+function findMis(id) { for (const d of T.days) for (const m of d.missions) if (m.id === id) return { day: d, m }; return null; }
+// 도장은 인증사진이 있으면 찍히고, 사진을 지우면 사라집니다.
+const misPics = id => list('photo:').filter(p => p.data.mission === id).sort((a, b) => a.data.taken - b.data.taken);
 const isB = r => !!(r.b && get('plan:' + r.id)?.b);
 const pick = r => isB(r) ? r.b : r.a;
 const linkOK = u => /^https:\/\//.test(u || '');
@@ -165,6 +168,71 @@ function links(p, r) {
 }
 const myNotes = () => list('note:').filter(n => n.data.from !== who).sort((a, b) => a.data.openAt - b.data.openAt);
 const arrived = () => myNotes().filter(n => n.data.body && !get('seen:' + n.id + ':' + who));
+
+/* ---------- 루트 지도 ---------- */
+let mapAll = false;
+const DAYC = ['#C23B4E', '#B86A00', '#0F8F80', '#2F4B7C', '#8A4FA3'];
+const km = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) * .01112;
+const kmT = k => k < 1 ? '1km 안쪽' : `약 ${Math.round(k)}km`;
+function stops(D) {
+  const s = [];
+  const add = (p, t) => { if (!p?.xy) return; const l = s.at(-1); if (l && km(l.xy, p.xy) < .05) return; s.push({ name: p.name, xy: p.xy, home: !!p.home, t }); };
+  add(D.start); D.rows.forEach(r => add(pick(r), r.t)); add(D.end);
+  let n = 0; s.forEach(x => x.no = x.home ? 0 : ++n);
+  return s;
+}
+const total = s => s.slice(1).reduce((k, x, i) => k + km(s[i].xy, x.xy), 0);
+const mix = t => `rgb(${[[15, 143, 128], [194, 59, 78]].reduce((a, b) => a.map((v, i) => Math.round(v + (b[i] - v) * t))).join()})`;
+function mapSVG(ds) {
+  const all = ds.length > 1, R = ds.map(stops), P = R.flat();
+  let x0 = Math.min(...P.map(p => p.xy[0])), x1 = Math.max(...P.map(p => p.xy[0])), y0 = Math.min(...P.map(p => p.xy[1])), y1 = Math.max(...P.map(p => p.xy[1]));
+  let w = Math.max(x1 - x0, 340) * 1.3, h = Math.max(y1 - y0, 340) * 1.24;
+  if (h < w * .8) h = w * .8; if (h > w * 1.35) w = h / 1.35;
+  const vx = (x0 + x1) / 2 - w / 2, vy = (y0 + y1) / 2 - h / 2, u = w / 360, f = v => v.toFixed(1);
+  // 겹치는 번호는 살짝 떼어 놓습니다
+  const M = [];
+  for (const s of P) { let m = M.find(m => m.name === s.name || km(m.at, s.xy) < .05); if (!m) M.push(m = { name: s.name, at: s.xy, x: s.xy[0], y: s.xy[1], home: s.home, nos: [] }); if (s.no) m.nos.push(s.no); s.m = m; }
+  const gap = (all ? 12 : 27) * u;
+  for (let k = 0; k < 300; k++) for (let i = 0; i < M.length; i++) {
+    for (let j = i + 1; j < M.length; j++) {
+      const a = M[i], b = M[j]; let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+      if (d >= gap) continue;
+      if (d < 1e-6) { dx = Math.cos(i * 2 + j); dy = Math.sin(i * 2 + j); d = 1; }
+      const q = (gap - Math.min(d, gap)) / 2 * .6 / d; a.x -= dx * q; a.y -= dy * q; b.x += dx * q; b.y += dy * q;
+    }
+    M[i].x = Math.min(vx + w - 15 * u, Math.max(vx + 15 * u, M[i].x)); M[i].y = Math.min(vy + h - 24 * u, Math.max(vy + 15 * u, M[i].y));
+  }
+  const line = [], cap = [];
+  R.forEach((s, di) => s.slice(1).forEach((b, i) => {
+    const a = s[i].m, c = b.m; if (a === c) return;
+    const dx = c.x - a.x, dy = c.y - a.y, L = Math.hypot(dx, dy), bow = all ? .07 + .03 * di : .13;
+    const qx = (a.x + c.x) / 2 - dy * bow, qy = (a.y + c.y) / 2 + dx * bow, col = all ? DAYC[ds[di].n - 1] : mix(s.length < 3 ? 0 : i / (s.length - 2));
+    const d = `M${f(a.x)} ${f(a.y)}Q${f(qx)} ${f(qy)} ${f(c.x)} ${f(c.y)}`;
+    line.push(`<path d="${d}" stroke="#fff" stroke-width="${f(7 * u)}"/><path d="${d}" stroke="${col}" stroke-width="${f((all ? 3 : 3.6) * u)}"/>`);
+    if (L > (all ? 46 : 34) * u) {
+      const mx = (a.x + 2 * qx + c.x) / 4, my = (a.y + 2 * qy + c.y) / 4;
+      cap.push(`<path transform="translate(${f(mx)} ${f(my)}) rotate(${f(Math.atan2(dy, dx) * 180 / Math.PI)}) scale(${u.toFixed(3)})" d="M-6-7 8 0-6 7-3 0Z" fill="${col}" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/>`);
+    }
+  }));
+  const pins = M.map(m => {
+    const g = `translate(${f(m.x)} ${f(m.y)}) scale(${u.toFixed(3)})`, lead = Math.hypot(m.x - m.at[0], m.y - m.at[1]) > 6 * u && !all ? `<path d="M${f(m.x)} ${f(m.y)}L${f(m.at[0])} ${f(m.at[1])}" stroke="#4A2B36" stroke-width="${f(1.2 * u)}"/><circle cx="${f(m.at[0])}" cy="${f(m.at[1])}" r="${f(2.4 * u)}" fill="#4A2B36"/>` : '';
+    if (m.home) return lead + `<g transform="${g}"><circle r="13" fill="#FFD66B" stroke="#4A2B36" stroke-width="2"/><path d="M-6.5 0 0-6.5 6.5 0M-4.5-1v6.5h9V-1" fill="none" stroke="#4A2B36" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>`;
+    if (all) return `<circle cx="${f(m.x)}" cy="${f(m.y)}" r="${f(4 * u)}" fill="#fff" stroke="#4A2B36" stroke-width="${f(1.8 * u)}"/>`;
+    const t = m.nos.join('·');
+    return lead + `<g transform="${g}"><circle r="12" fill="#fff" stroke="#4A2B36" stroke-width="2"/><text y="5" text-anchor="middle" font-size="${t.length > 2 ? 11 : 15}" fill="#4A2B36" class="j">${t}</text></g>`;
+  });
+  const towns = T.towns.filter(t => t[1] > vx + 20 * u && t[1] < vx + w - 20 * u && t[2] > vy + 14 * u && t[2] < vy + h - 14 * u && !M.some(m => Math.abs(m.x - t[1]) < 34 * u && Math.abs(m.y - t[2]) < 20 * u)).map(t => `<text x="${t[1]}" y="${t[2]}" font-size="${f(13 * u)}" fill="#5F6B4A" stroke="#FFF6DC" stroke-width="${f(3.5 * u)}" stroke-linejoin="round" paint-order="stroke" text-anchor="middle" class="j">${esc(t[0])}</text>`);
+  return `<svg class="map" viewBox="${f(vx)} ${f(vy)} ${f(w)} ${f(h)}" role="img" aria-label="${ds.length > 1 ? '5일 전체' : ds[0].n + '일차'} 이동 루트 지도"><rect x="${f(vx)}" y="${f(vy)}" width="${f(w)}" height="${f(h)}" fill="#BFEAE0"/><path d="${esc(T.land)}" fill="#FFF6DC" stroke="#4A2B36" stroke-width="${f(1.6 * u)}" stroke-linejoin="round"/>${towns.join('')}<g fill="none" stroke-linecap="round">${line.join('')}</g>${cap.join('')}${pins.join('')}<text x="${f(vx + w - 6 * u)}" y="${f(vy + h - 6 * u)}" text-anchor="end" font-size="${f(9 * u)}" fill="#4A2B36">일본 국토교통성 국토수치정보 가공</text></svg>`;
+}
+function mapCard(D) {
+  if (!T.land || !T.towns) return ''; // 예전 일정 파일이면 지도를 숨깁니다
+  const s = stops(D);
+  const dayRows = T.days.map(d => `<div class="leg"><span class="no" style="background:${DAYC[d.n - 1]};color:#fff">${d.n}</span><span class="b">${d.n}일차 <span class="s" style="font-weight:400">${esc(d.title)}</span></span><span class="s">${kmT(total(stops(d)))}</span></div>`).join('');
+  const stopRows = s.map((x, i) => `<div class="leg"><span class="no ${x.home ? 'hm' : ''}">${x.home ? '<svg width="16" height="16" viewBox="-8 -8 16 16" aria-label="숙소"><path d="M-6.5 0 0-6.5 6.5 0M-4.5-1v6.5h9V-1" fill="none" stroke="#4A2B36" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>' : x.no}</span><span>${esc(x.name)}</span><span class="s">${i ? kmT(km(s[i - 1].xy, x.xy)) : '출발'}</span></div>`).join('');
+  return `<section class="card ink" style="margin-top:8px"><h2>얼마나 움직일까?</h2><div class="chips g2"><button data-a="mapmode" data-v="day" aria-pressed="${!mapAll}">${D.n}일차</button><button data-a="mapmode" data-v="all" aria-pressed="${mapAll}">5일 전체</button></div>
+<button class="mapbtn" data-a="mapbig" aria-label="지도 크게 보기">${mapSVG(mapAll ? T.days : [D])}</button><p class="s" style="text-align:center">지도를 누르면 크게 보여요</p>
+<div>${mapAll ? dayRows : stopRows}</div><p class="b">직선으로 모두 더하면 ${kmT(mapAll ? T.days.reduce((k, d) => k + total(stops(d)), 0) : total(s))}</p><p class="s">장소를 직선으로 이은 그림이라 실제 찻길은 더 길어요.</p></section>`;
+}
 
 /* ---------- 화면 ---------- */
 const V = {
@@ -194,7 +262,7 @@ ${r.b ? `<button class="dash" data-a="flip" data-v="${r.id}">${b ? `다시 ${esc
       D.must.filter(m => m.t ? m.t >= t : m.text !== '-').forEach(m => mainH += `<div class="must row"><span style="font-size:15px;flex:none">꼭 지킬 시간</span><span class="j" style="font-size:17px;text-align:right">${esc(m.text)}</span></div>`);
       const nx = rs.slice(i + 1).filter(x => !get('visit:' + x.id)).slice(0, 3);
       if (nx.length) mainH += `<div>${nx.map(x => `<button class="next" data-a="place" data-v="${x.id}"><span class="j">${x.t}</span><span class="b">${esc(pick(x).name)}</span></button>`).join('')}</div>`;
-      const m = D.missions.find(m => !get('mission:' + m.id));
+      const m = D.missions.find(m => !misPics(m.id).length);
       if (m) mainH += `<button class="pinkb" style="border-radius:22px;padding:14px 18px;display:block;text-align:left" data-a="tab" data-v="us"><span class="s">오늘의 커플 미션</span><br><span style="font-size:20px">${esc(m.text)}</span></button>`;
     } else if (d0 < first.date) {
       const todo = T.check.filter(c => !get('check:' + c.id));
@@ -212,7 +280,7 @@ ${r.b ? `<button class="dash" data-a="flip" data-v="${r.id}">${b ? `다시 ${esc
       const b = isB(r), p = pick(r);
       return `<button class="item" data-a="place" data-v="${r.id}"><span class="j">${r.t}</span><span><b>${esc(p.name)}</b>${seg === '식당' && (p.food || p.hours) ? `<span class="bb">${esc([p.food, p.hours].filter(Boolean).join(', '))}</span>` : ''}${r.b ? `<span class="bb"><em>${b ? 'A' : 'B'}</em>${esc((b ? r.a : r.b).name)}</span>` : ''}</span>${get('visit:' + r.id) ? '<span class="stamp">참!</span>' : ''}</button>`;
     }).join('');
-    return `<header>${segs}${seg === '준비물' ? '<h1>떠나기 전에</h1>' : `<div><h1>둘만의 ${D.n}일차</h1><p style="font-weight:500">${esc(D.title)}</p></div>${days}`}</header><main>${body}</main>`;
+    return `<header>${segs}${seg === '준비물' ? '<h1>떠나기 전에</h1>' : `<div><h1>둘만의 ${D.n}일차</h1><p style="font-weight:500">${esc(D.title)}</p></div>${days}`}</header><main>${body}${seg === '일정' ? mapCard(D) : ''}</main>`;
   },
   talk() {
     const cs = ['기본', '식당', '관광지', '렌터카', '숙소', '쇼핑', '긴급', '찜'];
@@ -220,10 +288,10 @@ ${r.b ? `<button class="dash" data-a="flip" data-v="${r.id}">${b ? `다시 ${esc
     return `<header><h1>이렇게 말해봐요</h1><div class="chips cats">${cs.map(c => `<button data-a="cat" data-v="${c}" aria-pressed="${c === cat}">${c}</button>`).join('')}</div></header><main>${cat === '긴급' ? '<div class="g2"><a class="btn red" href="tel:110">경찰 110</a><a class="btn red" href="tel:119">구급·화재 119</a></div>' : ''}${ps.map(phrase).join('') || '<div class="card"><p>자주 쓸 말의 하트를 누르면 여기에 모여요.</p></div>'}</main>`;
   },
   us() {
-    const D = T.days[day], n = D.missions.filter(m => get('mission:' + m.id)).length;
+    const D = T.days[day], n = D.missions.filter(m => misPics(m.id).length).length;
     const got = myNotes(), sent = list('note:').filter(x => x.data.from === who).sort((a, b) => a.data.openAt - b.data.openAt);
-    return `<header style="padding-bottom:0"><div class="chips days">${T.days.map((d, i) => `<button data-a="day" data-v="${i}" aria-pressed="${i === day}">${d.md}<span class="s">${d.dow}</span></button>`).join('')}</div><div class="row" style="align-items:flex-end"><div style="padding-bottom:14px"><h1>${D.n}일차<br>커플 미션</h1><p style="font-weight:500">${n === D.missions.length ? '모두 성공! 최고의 짝꿍' : `도장 ${n}개, ${D.missions.length - n}개 남았어요`}</p></div><div style="margin-bottom:-6px">${pair}</div></div></header>
-<main style="padding-top:0"><section class="card ink" style="gap:0;padding:6px 16px">${D.missions.map(m => { const on = !!get('mission:' + m.id); return `<button class="mis" data-a="mission" data-v="${m.id}" aria-pressed="${on}"><span><small>${esc(m.place)}</small><span class="t">${esc(m.text)}</span></span><span class="stamp ${on ? '' : 'no'}">${on ? '참!' : '도장'}</span></button>`; }).join('')}</section>
+    return `<header style="padding-bottom:0"><div class="chips days">${T.days.map((d, i) => `<button data-a="day" data-v="${i}" aria-pressed="${i === day}">${d.md}<span class="s">${d.dow}</span></button>`).join('')}</div><div class="row" style="align-items:flex-end"><div style="padding-bottom:14px"><h1>${D.n}일차<br>커플 미션</h1><p style="font-weight:500">${n === D.missions.length ? '모두 성공! 최고의 짝꿍' : `사진 올리면 도장 참! ${n}/${D.missions.length}`}</p></div><div style="margin-bottom:-6px">${pair}</div></div></header>
+<main style="padding-top:0"><section class="card ink" style="gap:0;padding:6px 16px">${D.missions.map(m => { const p = misPics(m.id).at(-1); return `<button class="mis" data-a="${p ? 'view' : 'mission'}" data-v="${p ? p.id : m.id}"><span><small>${esc(m.place)}</small><span class="t">${esc(m.text)}</span></span>${p ? `<span class="proof"><span class="ph" data-photo="${p.id}"></span><span class="stamp">참!</span></span>` : `<span class="stamp no" style="flex-direction:column;font-size:13px;line-height:1.1"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="${ICON.memory}"/></svg>인증</span>`}</button>`; }).join('')}</section>
 <div class="row" style="margin-top:10px"><h2>비밀 쪽지</h2><button class="red" style="border-radius:99px;padding:0 20px" data-a="write">쪽지 쓰기</button></div>
 ${got.map(x => x.data.body ? `<button class="row ${get('seen:' + x.id + ':' + who) ? '' : 'red'}" style="${get('seen:' + x.id + ':' + who) ? 'background:#fff;' : ''}min-height:60px;border-radius:22px;padding:12px 18px;font-size:18px" data-a="note" data-v="${x.id}"><span>${get('seen:' + x.id + ':' + who) ? `${when(x.data.openAt)}의 쪽지` : '쪽지가 도착했어요'}</span>${env(36)}</button>` : `<div class="card row" style="flex-direction:row;background:#FFEDEB"><span class="j" style="font-size:18px">잠긴 쪽지</span><span class="s b">${when(x.data.openAt)}에 열려요</span></div>`).join('')}
 ${sent.length ? `<p class="s b" style="margin-top:6px">내가 보낸 쪽지</p>` + sent.map(x => `<div class="card"><p class="hand" style="font-size:20px;line-height:1.35">${esc((x.data.body || '이 휴대폰에는 내용이 없어요').slice(0, 60))}</p><div class="row"><span class="s">${when(x.data.openAt)} ${x.dirty ? '· 아직 안 보냈어요' : ''}</span><button class="plain s" data-a="delnote" data-v="${x.id}" style="min-height:44px;color:#A82F42">지우기</button></div></div>`).join('') : ''}
@@ -233,7 +301,7 @@ ${!got.length && !sent.length ? '<div class="card" style="background:#FFEDEB"><p
     const out = [];
     for (const d of T.days) {
       const ph = list('photo:').filter(p => p.data.day === d.n).sort((a, b) => a.data.taken - b.data.taken);
-      const groups = [...d.rows.map(r => ({ r, name: pick(r).name, ph: ph.filter(p => p.data.row === r.id) })), { name: '우리 둘', ph: ph.filter(p => !p.data.row) }]
+      const groups = [...d.rows.map(r => ({ r, name: pick(r).name, ph: ph.filter(p => p.data.row === r.id) })), { name: '커플 미션', ph: ph.filter(p => p.data.mission) }, { name: '우리 둘', ph: ph.filter(p => !p.data.row && !p.data.mission) }]
         .filter(g => g.ph.length || (g.r && ['남편', '아내'].some(w => get(`rate:${g.r.id}:${w}`))));
       if (!groups.length) continue;
       out.push(`<h2 class="hand" style="font-size:24px;margin-top:8px">${d.n}일차, ${d.md} (${d.dow})</h2>` + groups.map(g => `<article class="diary">${g.ph.length ? `<div class="pics">${g.ph.map(pol).join('')}</div>` : ''}<div class="row"><h2>${esc(g.name)}</h2>${g.r ? `<button data-a="place" data-v="${g.r.id}" style="min-height:44px">기록하기</button>` : ''}</div>${g.r ? `<div class="g2">${['남편', '아내'].map(w => { const x = get(`rate:${g.r.id}:${w}`); return x ? `<div class="say ${w === '아내' ? 'w' : ''}"><span class="j">${w}</span><div class="hearts" role="img" aria-label="하트 ${+x.h || 0}개">${[1, 2, 3, 4, 5].map(i => heart(i <= x.h, 20)).join('')}</div><p class="hand">${esc(x.t)}</p></div>` : ''; }).join('')}</div>` : ''}</article>`).join(''));
@@ -277,7 +345,9 @@ const A = {
   seg(v) { tab = 'plan'; seg = v; render(); scrollTo(0, 0); }, day(v) { day = +v; render(); }, cat(v) { cat = v; render(); },
   async flip(v) { await put('plan:' + v, { b: !get('plan:' + v)?.b }); if ($('#place')) placeSheet(v, true); },
   async visit(v) { const on = !get('visit:' + v); await put('visit:' + v, on ? { v: 1 } : { del: 1 }); if (on) toast('도장 참!'); if ($('#place')) placeSheet(v, true); },
-  mission(v) { const on = !get('mission:' + v); put('mission:' + v, on ? { v: 1 } : { del: 1 }); if (on) toast('미션 성공! 참!'); },
+  mission(v) { photoFor = null; misFor = v; $('#file').click(); },
+  mapmode(v) { mapAll = v === 'all'; render(); },
+  mapbig() { layer(`<div class="full mapfull"><h2>${mapAll ? '5일 전체 루트' : `${T.days[day].n}일차 루트`}</h2>${mapSVG(mapAll ? T.days : [T.days[day]])}<button class="red" data-a="close" style="width:100%;max-width:420px">닫기</button></div>`); },
   check(v) { put('check:' + v, get('check:' + v) ? { del: 1 } : { v: 1 }); },
   place(v) { placeSheet(v); },
   talkhere(v) { const { r } = findRow(v), own = r.say || [], base = PHRASES[r.cat].filter(p => !own.some(o => o[0] === p[0])); sheet(`<h2>${esc(pick(r).name)}<br>에서 쓸 말</h2>${[...(isB(r) ? [] : own), ...(isB(r) && r.b.name !== r.a.name ? PHRASES[r.cat] : base)].map(phrase).join('')}`); },
@@ -292,7 +362,7 @@ const A = {
   async fav(v, el) { favs = favs.includes(v) ? favs.filter(x => x !== v) : [...favs, v]; await kvSet('favs', favs); const on = favs.includes(v); if (layered) { el.innerHTML = heart(on); el.setAttribute('aria-pressed', on); } render(); },
   h(v) { const n = +v === +$('#hs').dataset.h ? 0 : +v; $('#hs').dataset.h = n; document.querySelectorAll('#hs button').forEach((b, i) => b.innerHTML = heart(i < n, 30)); },
   async rate(v) { await put(`rate:${v}:${who}`, { h: +$('#hs').dataset.h, t: $('#rt').value.trim() }); toast('일기에 적었어요'); },
-  photo(v) { photoFor = v || null; $('#file').click(); },
+  photo(v) { misFor = null; photoFor = v || null; $('#file').click(); },
   view(v) {
     const p = items.get(v);
     layer(`<div class="full view"><span class="ph" data-photo="${v}">사진 불러오는 중</span><p class="hand" style="font-size:24px">${esc(p.data.place)}</p><input id="cap" maxlength="60" style="max-width:420px;color:var(--ink)" aria-label="사진 메모" placeholder="사진에 한마디" value="${esc(p.data.cap)}"><div class="g3" style="width:100%;max-width:420px"><button data-a="cap" data-v="${v}">메모 저장</button><button class="pinkb" data-a="delphoto" data-v="${v}">지우기</button><button class="sunb" data-a="close">닫기</button></div></div>`);
